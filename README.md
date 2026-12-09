@@ -1,5 +1,13 @@
 # 辅导员 AI 问答助手
 
+[![CI](https://github.com/lixinyao00/fudaoyuan-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/lixinyao00/fudaoyuan-agent/actions/workflows/ci.yml)
+![Java](https://img.shields.io/badge/Java-17-orange)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.5-brightgreen)
+![Spring AI](https://img.shields.io/badge/Spring%20AI-1.0.0-6DB33F)
+![Milvus](https://img.shields.io/badge/Milvus-2.3%2B-00A1EA)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D)
+![MCP](https://img.shields.io/badge/MCP-Server-blueviolet)
+
 基于《清华大学学生手册（2025）》回答学籍、请假、宿舍和奖助学金等问题，并在答案旁展示所用的手册片段。学生端支持多轮问答，管理端可维护知识库和提示词、查看问答记录及危机告警。
 
 ## 技术栈
@@ -116,10 +124,10 @@ curl -fsSN http://localhost:8080/api/chat/stream -H "Authorization: Bearer $TOKE
 
 用 `curl -iN -H 'Accept: text/event-stream' http://localhost:8080/sse` 可验证 SSE 建连。收到 `endpoint` 事件后，用客户端对事件给出的 `/mcp/message?sessionId=…` 依次发 `initialize`、`notifications/initialized`、`tools/list` 和 `tools/call`，响应会回到 SSE 连接。两个 MCP 工具都是只读的，手册工具仅查询内置手册。MCP 端点独立于问答 API 的 JWT 路由。联系方式来自校方页面。 [清华大学服务信息](https://www.tsinghua.edu.cn/zjqh/syxx/fwxx.htm) · [学生部（处）联系方式](https://www.tsinghua.edu.cn/xsb/lxwm.htm)
 
-## 回归与面试导读
+## 单元测试与效果回归
 
 ```bash
 mvn test
 ```
 
-`src/test/resources/eval-questions.json` 有 28 条人工抽查问题，包含三组追问。可以检查答案是否与引用一致，以及追问能否回到上一轮主题。核心类和常见面试问题见 [INTERVIEW_GUIDE.md](INTERVIEW_GUIDE.md)。
+`src/test/resources/eval-questions.json` 收录了 28 条高频学生事务咨询问题（含 3 组多轮追问），可用于抽查检索引用命中与多轮上下文一致性。单元测试覆盖文档切片边界、Rerank 正常排序与异常降级、会话记忆滑动窗口与本地降级、问答缓存失效以及 MCP 工具调用。
