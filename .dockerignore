@@ -1,0 +1,4 @@
+**
+!Dockerfile
+!target/
+!target/my-rag-agent-1.0.0.jar

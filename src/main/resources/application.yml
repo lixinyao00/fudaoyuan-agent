@@ -1,0 +1,134 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: my-rag-agent
+
+  main:
+    web-application-type: servlet
+  ai:
+    model:
+      chat: none
+      embedding: none
+      image: none
+      audio:
+        transcription: none
+        speech: none
+      moderation: none
+    mcp:
+      server:
+        enabled: ${MCP_ENABLED:true}
+        name: campus-rag
+        version: 1.0.0
+        type: SYNC
+        sse-endpoint: /sse
+        sse-message-endpoint: /mcp/message
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      connect-timeout: 500ms
+      timeout: 500ms
+
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+  
+  # 数据库配置 (MySQL 生产库)
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3307/ragdb?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USERNAME:rag}
+    password: ${MYSQL_PASSWORD}
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+  
+# 内置知识库（启动时自动导入，库中已有则跳过；设为 false 可关闭）
+rag:
+  redis:
+    enabled: ${RAG_REDIS_ENABLED:false}
+  memory:
+    rounds: ${RAG_MEMORY_ROUNDS:6}
+    ttl: ${RAG_MEMORY_TTL:30m}
+    local-capacity: ${RAG_MEMORY_LOCAL_CAPACITY:1000}
+  cache:
+    enabled: ${RAG_CACHE_ENABLED:true}
+    ttl: ${RAG_CACHE_TTL:30m}
+  kb:
+    enabled: true
+    title: 学生手册.md
+    resource: classpath:kb/student-handbook.md
+
+# 应用认证配置
+app:
+  jwt:
+    # HS256 密钥（需 >= 32 字节），生产环境请通过环境变量覆盖
+    secret: ${APP_JWT_SECRET}
+    # token 有效期（小时）
+    expiration-hours: 24
+  default-admin:
+    # 启动时自动创建的默认管理员
+    username: admin
+    password: ${APP_DEFAULT_ADMIN_PASSWORD}
+
+# MyBatis-Plus 配置
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+# 日志配置
+logging:
+  level:
+    com.study.ragagent: INFO
+    org.springframework: INFO
+
+# AI 配置
+ai:
+  provider: ${AI_PROVIDER:qwen}
+  deepseek:
+    api-key: ${DEEPSEEK_API_KEY:}
+    base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com/v1}
+    model: ${DEEPSEEK_MODEL:deepseek-chat}
+    max-tokens: 800
+    temperature: 0.2
+  qwen:
+    api-key: ${QWEN_API_KEY:${DASHSCOPE_API_KEY:}}
+    base-url: ${QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    model: ${QWEN_MODEL:qwen-plus}
+    max-tokens: 800
+    temperature: 0.2
+    reasoning-effort: ${QWEN_REASONING_EFFORT:}
+  rerank:
+    enabled: ${RERANK_ENABLED:false}
+    # 完整的 Rerank 请求端点
+    base-url: ${RERANK_BASE_URL:https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
+    api-key: ${RERANK_API_KEY:}
+    model: ${RERANK_MODEL:gte-rerank}
+    top-n: ${RERANK_TOP_N:5}
+    min-score: ${RERANK_MIN_SCORE:0.0}
+    timeout-ms: ${RERANK_TIMEOUT_MS:1500}
+  embedding:
+    # Embedding 用千问（阿里云 DashScope）
+    base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api-key: ${DASHSCOPE_API_KEY:}
+    model: text-embedding-v3
+    dimension: 1024
+
+# Milvus 配置
+milvus:
+  enabled: ${MILVUS_ENABLED:true}
+  host: ${MILVUS_HOST:localhost}
+  port: ${MILVUS_PORT:19530}
+  collection-name: knowledge_base
+  dimension: 1024

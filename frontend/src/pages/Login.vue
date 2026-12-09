@@ -3,7 +3,7 @@
     <div class="login-card">
       <div class="brand">
         <div class="brand-icon">🎓</div>
-        <h1>辅导员问答系统</h1>
+        <h1>辅导员AI问答助手</h1>
         <p>登录后继续使用</p>
       </div>
 
@@ -55,7 +55,6 @@
         </button>
       </form>
 
-      <p class="hint">请使用已配置的账号登录</p>
     </div>
   </div>
 </template>
@@ -206,27 +205,7 @@ async function submit() {
 .submit:hover:not(:disabled) { background: #2360db; transform: translateY(-1px); }
 .submit:disabled { background: #b7c4d6; color: #f2f5f9; cursor: not-allowed; }
 
-.hint { margin: 22px 0 0; text-align: center; color: #8a96a3; font-size: 12px; }
 
-.demo-accounts { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
-.demo-account {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 14px;
-  border: 1px solid #e4e8ee;
-  border-radius: 9px;
-  background: #f8fafc;
-  font-size: 13px;
-  transition: border-color 0.18s, background 0.18s;
-}
-.demo-account.active {
-  border-color: #2f6df0;
-  background: #eef4ff;
-}
-.demo-role { color: #4a5768; font-weight: 600; }
-.demo-account.active .demo-role { color: #1f64da; }
-.demo-creds { color: #6b7785; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
 @media (max-width: 480px) {
   .login-card { padding: 28px 20px 22px; }
