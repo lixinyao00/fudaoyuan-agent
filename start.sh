@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-if [ -z "$PROFILE" ]; then
+if [ -z "$PROFILE" ] && [ -z "${SPRING_DATASOURCE_URL:-}" ]; then
     if ! nc -z 127.0.0.1 3307 >/dev/null 2>&1 && [ -f "src/main/resources/application-local.yml" ]; then
         PROFILE="local"
         echo "ℹ️  未检测到本地 MySQL(3307)，自动启用 local profile（H2 本地库 + 关键词检索模式）"
