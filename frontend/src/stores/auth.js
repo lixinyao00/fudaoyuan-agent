@@ -60,7 +60,9 @@ export const auth = {
     const token = body?.token || body?.accessToken || body?.jwt || ''
     const user = body?.user || body?.currentUser || body || null
     if (!token) {
-      throw new Error('登录响应缺少 token')
+      // 优先显示后端返回的错误信息（如"用户名或密码错误"）
+      const msg = resp?.message || body?.message || resp?.msg || '登录失败，请检查用户名和密码'
+      throw new Error(msg)
     }
     this.setSession(token, user)
     return this.user.value

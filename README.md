@@ -1,136 +1,125 @@
-# 辅导员智能问答系统
+# 辅导员 AI 问答助手
 
-给辅导员和学生用的问答机器人，基于《学生手册》做的检索增强生成（RAG）。后端是 Spring Boot，前端用的 Vue 3。
+基于《清华大学学生手册（2025）》回答学籍、请假、宿舍和奖助学金等问题，并在答案旁展示所用的手册片段。学生端支持多轮问答，管理端可维护知识库和提示词、查看问答记录及危机告警。
 
-## 用到的技术
+## 技术栈
 
-后端：
-- Java 17 + Spring Boot 3.2.5
-- MyBatis-Plus 3.5.5 做数据访问
-- MySQL 8.0 存业务数据
-- Milvus 做向量检索
-- PDFBox 解析 PDF 文档
-- OkHttp 调用大模型 API
-
-前端：
-- Vue 3 + Vite
-- Vue Router 4
-- Pinia 状态管理
-
-大模型接口支持：
-- 阿里 DashScope 做文本向量化
-- 小米 MiMo / DeepSeek 做对话生成
-
-## 项目结构
-
-```
-backend/                    后端代码
-  src/main/java/            Java 源码
-  src/main/resources/       配置文件、数据库脚本
-  pom.xml                   Maven 依赖配置
-  start.sh                  启动脚本
-  stop.sh                   停止脚本
-
-frontend/                   前端代码
-  src/                      Vue 源码
-  public/                   静态资源
-  package.json              npm 依赖
-
-docker-compose.yml          依赖服务编排（MySQL、Milvus、MinIO、etcd）
-Dockerfile                  应用容器构建
-.env.example                环境变量示例
-```
-
-## 环境准备
-
-需要提前装好：
-- JDK 17 或更高版本
-- Maven 3.8+
-- Node.js 18+
-- Docker 和 Docker Compose（跑 MySQL、Milvus 用）
-
-## 配置
-
-先把环境变量模板复制一份，然后填上自己的配置：
-
-```bash
-cp .env.example .env
-```
-
-主要配置项：
-
-| 变量名 | 说明 |
+| 模块 | 技术 |
 | --- | --- |
-| MYSQL_PASSWORD | 数据库密码 |
-| MYSQL_ROOT_PASSWORD | MySQL root 密码 |
-| APP_JWT_SECRET | JWT 签名密钥，至少 32 字节 |
-| APP_DEFAULT_ADMIN_PASSWORD | 管理员初始密码 |
-| MINIO_ACCESS_KEY / MINIO_SECRET_KEY | MinIO 存储密钥（Milvus 用） |
-| MIMO_API_KEY | MiMo 接口密钥（可选） |
-| DEEPSEEK_API_KEY | DeepSeek 接口密钥（可选） |
-| DASHSCOPE_API_KEY | 向量化接口密钥（可选） |
+| 后端 | Java 17、Spring Boot 3.4.5、Spring MVC、`SseEmitter` |
+| 模型 | Spring AI 1.0.0 `ChatClient`，支持千问与 DeepSeek |
+| 检索 | MyBatis-Plus 3.5.10.1、MySQL 8 或 H2、可选 Milvus 和 Rerank |
+| 会话 | 可选 Redis 7，有界本地内存回退 |
+| 接口 | JWT + `AuthInterceptor`，Spring AI MCP SSE |
+| 前端 | Vue 3、Vue Router、Vite |
 
-如果没有配置向量服务，系统会自动降级到关键词检索，也能用。
-
-## 启动
-
-### 先启动依赖服务
-
-```bash
-docker compose --env-file .env up -d mysql etcd minio standalone
+```mermaid
+flowchart LR
+    U[登录后提问] --> A[危机关键词与会话历史]
+    A --> C{首轮缓存命中？}
+    C -->|是| O[回答与原文引用]
+    C -->|否| W[按需改写追问]
+    W --> R[关键词召回与可选向量召回]
+    R --> K[可选 Rerank 取前五条]
+    K --> M[ChatClient 生成回答]
+    M --> O
+    K --> H[MCP 手册摘要]
 ```
 
-### 方式一：用脚本一键启动
+## 本机启动
+
+准备 Java 17、Maven 3.9 和 Node.js 22.14+。首次启动时用 `.env.example` 建立 `.env`，已有文件可直接补充所需配置。
 
 ```bash
-chmod +x start.sh stop.sh
-./start.sh --rebuild --web
+test -f .env || cp .env.example .env
+# 编辑 .env 后运行
+./start.sh --profile local --web --rebuild
 ```
 
-参数说明：
-- `--rebuild` 重新构建后端
-- `--web` 重新构建前端
-- `--port 8081` 换个端口启动
+访问 <http://localhost:8080/chat>，用户名默认是 `admin`，初次创建密码取自 `APP_DEFAULT_ADMIN_PASSWORD`。已有库里的管理员密码由数据库记录决定。停止服务执行 `./stop.sh`。
 
-启动后：
-- 前端地址：http://localhost:8080
-- 健康检查：http://localhost:8080/api/health
+`local` 使用 `data/ragdb` 下的 H2 数据和关键词检索，适合没有 Docker 的环境。首次启动会导入内置手册，`app.log` 中的「KB 自动导入完成」或「KB 已就绪」表示可以检索。已有库沿用原分块。要用新切片算法更新已有手册，可先备份数据库，再删除旧手册记录并重启导入。
 
-停止服务：
+### 环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `APP_JWT_SECRET`、`APP_DEFAULT_ADMIN_PASSWORD` | 必填。JWT 密钥至少 32 字节，管理员密码用于首次建库 |
+| `AI_PROVIDER` | 默认 `qwen`，也可填 `deepseek` |
+| `QWEN_API_KEY`、`DASHSCOPE_API_KEY`、`QWEN_MODEL` | 千问可用其中一个 Key，默认模型 `qwen-plus`。Embedding 单独用 DashScope Key |
+| `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL` | 使用 DeepSeek 时配置，默认 `deepseek-chat` |
+| `MYSQL_USERNAME`、`MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD` | Compose 的 MySQL 账号，本地 H2 无需配置 |
+| `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY` | Compose 的对象存储凭据 |
+| `RAG_REDIS_ENABLED`、`REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD` | 本机按需开启，Compose 默认启用 |
+| `RAG_MEMORY_ROUNDS`、`RAG_MEMORY_TTL`、`RAG_MEMORY_LOCAL_CAPACITY` | 默认六轮、30 分钟、本机最多 1000 个会话 |
+| `RAG_CACHE_ENABLED`、`RAG_CACHE_TTL` | 默认开启，TTL 30 分钟，只在 Redis 可用时缓存无历史的政策问答 |
+| `RERANK_*` | 可选，默认关闭。填完整端点与 Key。DashScope 原生端点和硅基流动等兼容端点的请求结构见 `RerankService` |
+| `MILVUS_ENABLED`、`MILVUS_HOST`、`MILVUS_PORT` | 向量服务，连接失败或缺 Embedding Key 时用关键词结果 |
+| `MCP_ENABLED` | 默认开启。公开部署可置为 `false`，或在入口限制 MCP 路由访问 |
+
+### Docker Compose
+
+填好 `.env` 中的管理员、JWT、MySQL、MinIO 和模型配置。镜像使用已打包的 JAR。
+
 ```bash
-./stop.sh
+(cd frontend && npm ci && npm run build)
+mvn package -DskipTests
+docker compose up -d --build
+docker compose logs -f app
 ```
 
-### 方式二：手动分别启动
+应用映射到本机 8080。已有 MySQL 数据卷会沿用原账号配置。可用 `docker compose down` 停止服务并保留数据目录。
 
-后端：
+## 验证问答
+
 ```bash
-mvn clean package -DskipTests
-java -jar target/my-rag-agent-1.0.0.jar
+curl -fsS http://localhost:8080/api/health
 ```
 
-前端开发模式：
+登录后，在浏览器问「本科生因病休学应该怎么办？」再问「那到期怎么回来？」。「新建会话」会清空当前对话并生成新的会话标识。
+
+命令行也可以调用相同接口。以下示例从环境变量取管理员密码，先登录，再用同一会话发两次请求。
+
 ```bash
-cd frontend
-npm ci
-npm run dev
+set -a
+. ./.env
+set +a
+TOKEN=$(python3 -c 'import json, os; print(json.dumps({"username": "admin", "password": os.environ["APP_DEFAULT_ADMIN_PASSWORD"]}))' |
+  curl -fsS http://localhost:8080/api/auth/login -H 'Content-Type: application/json' --data-binary @- |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+SESSION=$(uuidgen)
+
+curl -fsS http://localhost:8080/api/chat -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data "{\"question\":\"本科生因病休学应该怎么办？\",\"sessionId\":\"$SESSION\"}"
+curl -fsSN http://localhost:8080/api/chat/stream -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data "{\"question\":\"那到期怎么回来？\",\"sessionId\":\"$SESSION\"}"
 ```
 
-前端开发服务器默认在 http://localhost:5173，会把 `/api` 请求代理到后端 8080 端口。
+两个接口都支持只传 `question`。同步返回 `answer`、`references` 和 `logId`。SSE 成功时依次发送 `references`、若干 `chunk`、`done`，失败时发送 `error`。`done.data` 是完整答案。
 
-## 知识库
+## 连接 MCP
 
-默认没有开启启动时自动导入知识库，因为源码里没带 PDF 文件。
+使用支持 HTTP SSE 传输的客户端。Cursor 的 `.cursor/mcp.json` 示例如下。
 
-如果要用这个功能：
-1. 把 PDF 文件放到 `backend/src/main/resources/kb/` 目录
-2. 改 `application.yml` 里的 `rag.kb.enabled` 为 `true`
-3. 根据实际情况改 `rag.kb.title` 和 `rag.kb.resource`
+```json
+{
+  "mcpServers": {
+    "campus-rag": {
+      "url": "http://127.0.0.1:8080/sse"
+    }
+  }
+}
+```
 
-也可以在管理后台上传文档。
+- `searchStudentHandbook` 接收 `question`，返回手册标题、切片索引和原文摘要。
+- `queryCampusContacts` 接收 `keyword`，返回部门、地址、电话、业务范围和校方来源链接。
 
-## 几点提醒
+用 `curl -iN -H 'Accept: text/event-stream' http://localhost:8080/sse` 可验证 SSE 建连。收到 `endpoint` 事件后，用客户端对事件给出的 `/mcp/message?sessionId=…` 依次发 `initialize`、`notifications/initialized`、`tools/list` 和 `tools/call`，响应会回到 SSE 连接。两个 MCP 工具都是只读的，手册工具仅查询内置手册。MCP 端点独立于问答 API 的 JWT 路由。联系方式来自校方页面。 [清华大学服务信息](https://www.tsinghua.edu.cn/zjqh/syxx/fwxx.htm) · [学生部（处）联系方式](https://www.tsinghua.edu.cn/xsb/lxwm.htm)
 
-- `.env` 文件不要提交到 git，里面都是敏感信息
-- 部署到生产环境记得改掉默认的 JWT 密钥、管理员密码这些
-- `volumes/`、`uploads/`、`app.log` 这些目录不要打包给别人
+## 回归与面试导读
+
+```bash
+mvn test
+```
+
+`src/test/resources/eval-questions.json` 有 28 条人工抽查问题，包含三组追问。可以检查答案是否与引用一致，以及追问能否回到上一轮主题。核心类和常见面试问题见 [INTERVIEW_GUIDE.md](INTERVIEW_GUIDE.md)。

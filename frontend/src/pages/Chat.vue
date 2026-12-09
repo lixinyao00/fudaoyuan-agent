@@ -5,6 +5,7 @@
         <h1>辅导员AI问答助手</h1>
       </div>
       <div class="header-right" v-if="auth.isLoggedIn.value">
+        <button class="ghost-link new-session" type="button" @click="newSession">新建会话</button>
         <span class="user-chip">{{ auth.displayName.value }}</span>
         <span class="role-chip" :class="auth.isAdmin.value ? 'admin' : 'student'">{{ auth.isAdmin.value ? '管理员' : '学生' }}</span>
         <RouterLink v-if="auth.isAdmin.value" to="/admin" class="ghost-link">后台管理</RouterLink>
@@ -67,7 +68,7 @@
 </template>
 
 <script setup>
-import { ref, nextTick, onMounted } from 'vue'
+import { ref, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { chatStream, health } from '../services/api.js'
 import auth from '../stores/auth.js'
@@ -87,6 +88,24 @@ const chatContainer = ref(null)
 const inputEl = ref(null)
 const streamingContent = ref('')
 let abortFn = null
+const sessionId = ref(makeSessionId())
+
+function makeSessionId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function newSession() {
+  abortFn?.()
+  abortFn = null
+  sessionId.value = makeSessionId()
+  messages.value = []
+  input.value = ''
+  loading.value = false
+  streamingContent.value = ''
+  nextTick(() => inputEl.value?.focus())
+}
+
+onBeforeUnmount(() => abortFn?.())
 
 const quickQuestions = [
   '奖学金怎么申请？',
@@ -129,17 +148,21 @@ async function sendMessage(text) {
     references: []
   })
 
+  const activeSession = sessionId.value
   try {
     abortFn = chatStream(msg, {
       onReferences(refs) {
+        if (activeSession !== sessionId.value) return
         messages.value[assistantIndex].references = refs
       },
       onChunk(chunk) {
+        if (activeSession !== sessionId.value) return
         streamingContent.value += chunk
         messages.value[assistantIndex].content = streamingContent.value
         scrollToBottom()
       },
       onDone(fullAnswer) {
+        if (activeSession !== sessionId.value) return
         if (fullAnswer) {
           messages.value[assistantIndex].content = fullAnswer
         }
@@ -149,13 +172,14 @@ async function sendMessage(text) {
         scrollToBottom()
       },
       onError(err) {
+        if (activeSession !== sessionId.value) return
         messages.value[assistantIndex].content = '抱歉，网络错误，请稍后重试。' + (err || '')
         loading.value = false
         streamingContent.value = ''
         abortFn = null
         scrollToBottom()
       }
-    })
+    }, activeSession)
   } catch (e) {
     messages.value[assistantIndex].content = '抱歉，网络错误，请稍后重试。' + e.message
     loading.value = false
@@ -191,6 +215,7 @@ function formatMessage(text) {
 .role-chip.admin { background:#f0eefe; color:#6b4fd0; }
 .ghost-link { color:#1f64da; font-weight:700; text-decoration:none; padding:5px 10px; border:1px solid #cddcf8; border-radius:9px; }
 .ghost-link:hover { background:#eaf1fe; }
+.new-session { background:#fff; cursor:pointer; white-space:nowrap; }
 .logout-btn { background:#ffffff; color:#5b6775; border:1px solid #d8dee6; border-radius:9px; padding:6px 12px; font-size:12px; font-weight:700; cursor:pointer; }
 .logout-btn:hover { background:#fdeced; border-color:#e2b3b7; color:#c0392b; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; }
@@ -284,5 +309,5 @@ textarea:focus { border-color: #1a73e8; }
 .chat-container { max-width:920px; padding:40px 24px 28px; }.welcome { padding:clamp(48px,10vh,100px) 20px 45px; }.welcome-icon { display:grid; place-items:center; width:68px; height:68px; margin:0 auto 20px; border-radius:22px; color:#1f64da; background:#eaf1fe; font-size:30px; }.welcome h2 { color:#2d3741; font-size:30px; letter-spacing:-.02em; }.welcome p { color:#8a96a3; }.quick-questions { gap:10px; }.quick-btn { color:#5b6775; background:#fff; border-color:#d8dee6; padding:10px 15px; border-radius:99px; }.quick-btn:hover { color:#1f64da; border-color:#1f64da; background:#eaf1fe; transform:translateY(-2px); }
 .message { gap:12px; margin-bottom:20px; }.avatar { width:36px;height:36px; border:1px solid #e4e8ee; }.message.user .avatar { background:#eaf1fe; color:#1f64da; }.message.assistant .avatar { background:#ecf7f0; color:#1f7a45; }.bubble-wrapper { max-width:78%; }.bubble { padding:14px 17px; border-radius:18px; font-size:14px; line-height:1.8; }.message.user .bubble { background:#2f6df0; color:#fff; border-bottom-right-radius:5px; }.message.assistant .bubble { color:#2d3741; background:#fff; border-color:#e4e8ee; border-bottom-left-radius:5px; box-shadow:0 1px 3px rgba(40,56,74,.08); }.citations details { color:#5b6775; background:#f7f9fb; border:1px solid #e4e8ee; }.citations summary { color:#1f64da; }.citation-item { background:#fff; border-left-color:#2f6df0; }.citation-title { color:#2d3741; }.citation-snippet { color:#6b7785; }
 .input-area { padding:18px 24px 24px; background:#f5f7fa; border:0; }.input-wrapper { max-width:920px; padding:7px; background:#fff; border:1px solid #d8dee6; border-radius:15px; box-shadow:0 8px 22px rgba(40,56,74,.08); }.input-wrapper textarea { color:#2d3741; background:transparent; border:0; padding:11px 13px; }.input-wrapper textarea::placeholder { color:#9aa9b8; }.textarea:focus, textarea:focus { border:0; box-shadow:none; }.send-btn { min-width:96px; padding:11px 18px; border-radius:10px; background:#2f6df0; color:#fff; font-weight:700; }.send-btn:hover { background:#2360db; }.send-btn:disabled { background:#c3cbd6; color:#fff; }
-@media(max-width:620px){.header{padding:15px 18px}.subtitle{display:none}.header-right{gap:7px}.chat-container{padding:24px 14px}.bubble-wrapper{max-width:84%}.input-area{padding:12px}.send-btn{min-width:72px;padding-inline:12px}}
+@media(max-width:620px){.header{padding:15px 18px; flex-wrap:wrap; gap:10px}.subtitle{display:none}.header-right{gap:7px; flex-wrap:wrap}.chat-container{padding:24px 14px}.bubble-wrapper{max-width:84%}.input-area{padding:12px}.send-btn{min-width:72px;padding-inline:12px}}
 </style>

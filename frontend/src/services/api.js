@@ -90,10 +90,10 @@ export function authMe() {
 }
 
 /* ---------------- 问答 ---------------- */
-export function chat(question) {
+export function chat(question, sessionId) {
   return request('/chat', {
     method: 'POST',
-    body: JSON.stringify({ question })
+    body: JSON.stringify({ question, sessionId })
   })
 }
 
@@ -105,15 +105,16 @@ export function health() {
  * 流式问答 (SSE)
  * @param {string} question 问题
  * @param {object} callbacks - { onReferences, onChunk, onDone, onError }
+ * @param {string} [sessionId] 会话标识
  * @returns {Function} abort function
  */
-export function chatStream(question, callbacks) {
+export function chatStream(question, callbacks, sessionId) {
   const controller = new AbortController()
 
   fetch(BASE + '/chat/stream', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, sessionId }),
     signal: controller.signal
   }).then(response => {
     if (response.status === 401) {
@@ -132,7 +133,7 @@ export function chatStream(question, callbacks) {
 
     function processLine(line) {
       // 跳过空行和事件类型行
-      if (!line || line.startsWith('event:')) return
+      if (doneCalled || !line || line.startsWith('event:')) return
 
       // 处理data行
       if (line.startsWith('data:')) {
@@ -149,12 +150,13 @@ export function chatStream(question, callbacks) {
             // 过滤null字符
             const content = (parsed.data || '').replace(/\0/g, '')
             if (content) callbacks.onChunk(content)
-          } else if (eventType === 'done' && callbacks.onDone && !doneCalled) {
+          } else if (eventType === 'done') {
             doneCalled = true
-            callbacks.onDone(parsed.data)
+            callbacks.onDone?.(parsed.data)
             return
-          } else if (eventType === 'error' && callbacks.onError) {
-            callbacks.onError(parsed.data)
+          } else if (eventType === 'error') {
+            doneCalled = true
+            callbacks.onError?.(parsed.data)
             return
           }
         } catch (e) {
@@ -166,9 +168,9 @@ export function chatStream(question, callbacks) {
     function read() {
       reader.read().then(({ done, value }) => {
         if (done) {
-          if (!doneCalled && callbacks.onDone) {
+          if (!doneCalled) {
             doneCalled = true
-            callbacks.onDone()
+            callbacks.onError?.('连接已中断，请重试。')
           }
           return
         }
@@ -185,7 +187,8 @@ export function chatStream(question, callbacks) {
           processLine(line)
         }
 
-        if (!doneCalled) read()
+        if (doneCalled) reader.cancel().catch(() => {})
+        else read()
       }).catch(err => {
         if (err.name !== 'AbortError' && callbacks.onError && !doneCalled) {
           doneCalled = true

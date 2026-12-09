@@ -1,71 +1,64 @@
-# Git portable tools
-git-portable/
-portablegit.7z.exe
-git-installer.exe
-
-# Temporary files
-*.tar.gz
-git-status.txt
-connect_server.py
-
-# Diagnostic scripts
-deep_diagnose.sh
-deploy_mimo.sh
-diagnose_llm_issue.sh
-fix_llm_error.sh
-one_click_deploy.sh
-quick_check.sh
-test_llm_api.sh
-test_mimo_integration.sh
-
-# Documentation (temporary)
-LLM_API_问题排查指南.md
-MiMo接入部署指南.md
-完整解决方案.md
-立即修复.txt
-诊断结果与解决方案.md
-部署命令.txt
+# Maven
+target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
 
 # IDE
 .idea/
 *.iml
+*.iws
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
 
-# Build artifacts
-target/
-node_modules/
-dist/
+# Java
+*.class
+*.log
+*.ctxt
+.mtj.tmp/
+*.jar
+*.war
+*.nar
+*.ear
+*.zip
+*.tar.gz
+*.rar
+hs_err_pid*
+
+# Spring Boot
+application-dev.yml
 
 # Environment
 .env
-.env.local
-
-# Logs
-*.log
+.env.*
+!.env.example
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Large files
+# Temp
+tmp/
+temp/
+
+
+# 本地运行与工具状态
+/uploads/
+/volumes/
+/data/
+/app.log
+/frontend/node_modules/
+/.workbuddy-ai/
+/42 194 159 20 root 22.txt
 *.pdf
-
-# ===== 本地部署/诊断工具脚本（内含服务器凭据，严禁提交）=====
-# 项目源码只在 backend/ 与 frontend/ 内，根目录的脚本均为本地运维工具
-/*.js
-/*.py
-/*.ps1
-/*.bat
-/*.sh
-/*.html
-/package.json
-/package-lock.json
-/apache-maven-3.9.6/
-/maven.zip
 /.zcodeignore
-
-# 本地部署文档与报告（含密码/命令记录，严禁提交）
-/一键部署.txt
-/最终部署命令.txt
-/测试报告.md
-/验证部署.md
-/README_快速开始.md
+/AGENTS.md

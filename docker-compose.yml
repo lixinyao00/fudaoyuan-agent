@@ -23,8 +23,8 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY}
     ports:
-      - "9011:9001"
-      - "9010:9000"
+      - "127.0.0.1:9011:9001"
+      - "127.0.0.1:9010:9000"
     volumes:
       - ./volumes/minio:/minio_data
     command: minio server /minio_data --console-address ":9001"
@@ -55,8 +55,8 @@ services:
       timeout: 20s
       retries: 5
     ports:
-      - "19530:19530"
-      - "9091:9091"
+      - "127.0.0.1:19530:19530"
+      - "127.0.0.1:9091:9091"
     depends_on:
       - etcd
       - minio
@@ -66,13 +66,25 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: ragdb
-      MYSQL_USER: rag
+      MYSQL_USER: ${MYSQL_USERNAME:-rag}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
       TZ: Asia/Shanghai
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     volumes:
       - ./volumes/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-}"]
+    volumes:
+      - ./volumes/redis:/data
     restart: unless-stopped
 
   app:
@@ -82,21 +94,50 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
+      MYSQL_USERNAME: ${MYSQL_USERNAME:-rag}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
       APP_JWT_SECRET: ${APP_JWT_SECRET:?Set APP_JWT_SECRET}
       APP_DEFAULT_ADMIN_PASSWORD: ${APP_DEFAULT_ADMIN_PASSWORD:?Set APP_DEFAULT_ADMIN_PASSWORD}
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/ragdb?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
       MILVUS_HOST: standalone
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
-      MIMO_API_KEY: ${MIMO_API_KEY}
-      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY}
+      MILVUS_ENABLED: ${MILVUS_ENABLED:-true}
+      RAG_REDIS_ENABLED: ${RAG_REDIS_ENABLED:-true}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      RAG_MEMORY_ROUNDS: ${RAG_MEMORY_ROUNDS:-6}
+      RAG_MEMORY_TTL: ${RAG_MEMORY_TTL:-30m}
+      RAG_MEMORY_LOCAL_CAPACITY: ${RAG_MEMORY_LOCAL_CAPACITY:-1000}
+      RAG_CACHE_ENABLED: ${RAG_CACHE_ENABLED:-true}
+      RAG_CACHE_TTL: ${RAG_CACHE_TTL:-30m}
+      AI_PROVIDER: ${AI_PROVIDER:-qwen}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      QWEN_API_KEY: ${QWEN_API_KEY:-${DASHSCOPE_API_KEY:-}}
+      QWEN_BASE_URL: ${QWEN_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      QWEN_MODEL: ${QWEN_MODEL:-qwen-plus}
+      QWEN_REASONING_EFFORT: ${QWEN_REASONING_EFFORT:-}
+      RERANK_ENABLED: ${RERANK_ENABLED:-false}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_MODEL: ${RERANK_MODEL:-gte-rerank}
+      RERANK_TOP_N: ${RERANK_TOP_N:-5}
+      RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0.0}
+      RERANK_TIMEOUT_MS: ${RERANK_TIMEOUT_MS:-1500}
+      MCP_ENABLED: ${MCP_ENABLED:-true}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./uploads:/app/uploads
     depends_on:
-      - mysql
-      - standalone
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      standalone:
+        condition: service_started
     restart: unless-stopped
 networks:
   default:
-    name: milvus    
-    
+    name: milvus
