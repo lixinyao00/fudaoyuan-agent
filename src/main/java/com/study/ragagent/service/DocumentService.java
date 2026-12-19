@@ -214,16 +214,46 @@ public class DocumentService {
      */
     private List<String> parseDocument(String title, byte[] content) throws Exception {
         String text;
-        if (title != null && title.toLowerCase().endsWith(".pdf")) {
+        boolean pdf = title != null && title.toLowerCase().endsWith(".pdf");
+        if (pdf) {
             try (PDDocument document = Loader.loadPDF(content)) {
-                PDFTextStripper stripper = new PDFTextStripper();
-                text = stripper.getText(document);
+                text = extractPdfText(document);
+                String structured = readStructuredHandbook();
+                if (!structured.isBlank()) {
+                    List<String> chunks = HandbookChunker.splitPdf(text, structured);
+                    if (!chunks.isEmpty()) return chunks;
+                }
             }
         } else {
             text = new String(content, StandardCharsets.UTF_8);
         }
         text = cleanText(text);
-        return chunkText(text);
+        return HandbookChunker.isStructuredPolicy(text) ? HandbookChunker.split(text) : chunkText(text);
+    }
+
+    private static String extractPdfText(PDDocument document) throws Exception {
+        PDFTextStripper stripper = new PDFTextStripper();
+        stripper.setSortByPosition(true);
+        int pages = document.getNumberOfPages();
+        var text = new StringBuilder();
+        for (int page = 1; page <= pages; page++) {
+            stripper.setStartPage(page);
+            stripper.setEndPage(page);
+            text.append(stripper.getText(document)).append("\n第").append(page).append("页\n");
+        }
+        return text.toString();
+    }
+
+    private static String readStructuredHandbook() {
+        try {
+            var resource = new org.springframework.core.io.ClassPathResource("kb/student-handbook.md");
+            if (!resource.exists()) return "";
+            try (var input = resource.getInputStream()) {
+                return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /** 过滤分块前的确定性噪声行 */
