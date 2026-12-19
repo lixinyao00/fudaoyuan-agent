@@ -15,7 +15,7 @@ class CampusMcpToolsTest {
     private final DocumentService documents = mock(DocumentService.class);
     private final RagService rag = mock(RagService.class);
     private final KnowledgeBaseProperties props = new KnowledgeBaseProperties();
-    private final CampusMcpTools tools = new CampusMcpTools(rag, documents, props);
+    private final CampusMcpTools tools = new CampusMcpTools(rag, documents, props, new CampusAgentTools());
 
     @Test
     void returnsHandbookExcerptAndSourceFromScopedRetrieval() {

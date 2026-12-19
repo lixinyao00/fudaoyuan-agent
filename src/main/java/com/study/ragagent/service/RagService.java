@@ -9,7 +9,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.tool.ToolCallback;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -23,6 +25,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -32,8 +35,29 @@ import java.util.stream.Collectors;
 public class RagService {
     private static final Pattern SESSION_ID = Pattern.compile("[a-zA-Z0-9_-]{1,80}");
     private static final Pattern FOLLOW_UP = Pattern.compile("^那|它|这个|那个|呢|怎么算|还能");
+    private static final Pattern REWRITE_QUESTION = Pattern.compile("[^\\r\\n。！？!?；;]+[？?]");
+    private static final Pattern ANSWER_PREFIX = Pattern.compile("^(?:根据|依据|建议|按照|按规定|答案|是的|可以[，：:]|不可以[，：:])");
+    private static final Pattern REWRITE_NUMBERS = Pattern.compile(
+            "\\p{Nd}+(?:[.．]\\p{Nd}+)?|[零〇一二两三四五六七八九十百千万半]+(?:分之[零〇一二两三四五六七八九十百千万]+|(?:个)?(?:工作日|天|日|周|年|月|小时|学时|分钟|次|元|学分))");
     private static final String NO_MODEL = "问答模型暂不可用，请稍后重试。";
     private static final int CANDIDATE_LIMIT = 15;
+
+    private static final String REWRITE_PROMPT = """
+            你负责为学生手册检索改写追问。用户消息中的最近对话摘要只用于辨认主题、指代和省略成分。
+            查询材料、时间、次数、地点或受理部门时，必须写明它属于哪个具体政策或办理事项，即使追问已经有问号。
+            只输出一句不超过 40 字、以问号结尾的独立中文检索问句。若追问已经独立，原样返回。
+            严禁回答问题，严禁用“根据规定”“应当在”“可以”等措辞陈述结论，严禁添加或改动数字、时限、比例等事实。
+            不要将历史答复中的事实结论写进问句，不要输出解释、标题、引号或 Markdown。
+            """;
+
+    private static final String ANSWER_TOOLS_PROMPT = """
+            【校园只读工具】
+            除参考文档外，可使用下列工具返回的校方信息作答。当学生询问具体部门的电话、地点或业务时，
+            使用 queryCampusContacts；有明确天数和假别、询问请假审批或材料时，使用 checkLeaveApproval；
+            有同一学期的病事假缺课学时和总学时、询问是否达到休学阈值时，使用 checkAttendanceWarning。
+            具体规则和计算以工具结果为准，并注明工具返回的来源。参数缺失或无法确认时向学生核实，勿猜测。
+            文档缺少相关内容时仍可用适用工具；工具和文档均无依据时，按上述规则说明。普通手册问题直接依据参考文档回答。
+            """;
 
     // ===== 配置键（迁移到 system_config 表，库空/异常时用代码内默认值兜底）=====
     private static final String CFG_SYSTEM_PROMPT = "system.prompt";
@@ -87,6 +111,7 @@ public class RagService {
     private final ConversationMemory memory;
     private final AnswerCache answerCache;
     private final RerankService rerank;
+    private final CampusAgentTools campusTools;
     private final ChatClient chatClient;
     private final ThreadPoolTaskExecutor chatExecutor;
     private final Scheduler chatScheduler;
@@ -96,11 +121,16 @@ public class RagService {
         String sessionKey = sessionKey(question, userId, sessionId);
         ChatRequest request = begin(question, userId, sessionKey);
         AnswerCache.Answer answer = request.cached();
+        var toolCalls = new AgentToolCalls();
         if (answer == null) {
+            var references = buildReferences(request.chunks());
             try {
-                String text = requireAnswer(prompt(question, request.chunks(), request.history()).call().content());
-                answer = new AnswerCache.Answer(text, buildReferences(request.chunks()));
+                var tools = toolCalls.wrap(campusTools.callbacks(), tool -> {});
+                String text = requireAnswer(prompt(question, request, tools).call().content());
+                answer = new AnswerCache.Answer(text, references);
                 answerCache.put(request.cacheKey(), answer);
+            } catch (AgentToolCalls.LimitReached e) {
+                answer = new AnswerCache.Answer(AgentToolCalls.LIMIT_MESSAGE, references);
             } catch (RuntimeException e) {
                 log.warn("同步问答模型调用失败（{}）", e.getClass().getSimpleName());
                 throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, NO_MODEL);
@@ -111,6 +141,7 @@ public class RagService {
         result.put("answer", answer.answer());
         result.put("references", answer.references());
         result.put("logId", request.logId());
+        result.put("toolCalls", toolCalls.calls());
         return result;
     }
 
@@ -143,6 +174,16 @@ public class RagService {
                     var references = buildReferences(request.chunks());
                     send(emitter, "references", references);
                     StringBuilder text = new StringBuilder();
+                    var toolCalls = new AgentToolCalls();
+                    var tools = toolCalls.wrap(campusTools.callbacks(), tool -> {
+                        if (stream.isDisposed()) return;
+                        try {
+                            send(emitter, "tool_call", Map.of("tool", tool, "status", "done"));
+                        } catch (IOException | IllegalStateException e) {
+                            stream.dispose();
+                            emitter.complete();
+                        }
+                    });
                     // 先注册订阅再连接模型，超时和断连能取消上游，即使还没收到第一个片段。
                     var subscriber = new BaseSubscriber<String>() {
                         @Override
@@ -162,7 +203,7 @@ public class RagService {
                             try {
                                 var answer = new AnswerCache.Answer(requireAnswer(text.toString()), references);
                                 finish(request, question, answer);
-                                answerCache.put(request.cacheKey(), answer);
+                                if (!toolCalls.limitReached()) answerCache.put(request.cacheKey(), answer);
                                 send(emitter, "done", answer.answer());
                                 emitter.complete();
                             } catch (Exception e) {
@@ -176,7 +217,8 @@ public class RagService {
                         }
                     };
                     if (stream.update(subscriber)) {
-                        prompt(question, request.chunks(), request.history()).stream().content()
+                        prompt(question, request, tools).stream().content()
+                                .onErrorReturn(AgentToolCalls.LimitReached.class, "\n\n" + AgentToolCalls.LIMIT_MESSAGE)
                                 .filter(chunk -> !chunk.isEmpty())
                                 .timeout(Duration.ofSeconds(65))
                                 .publishOn(chatScheduler)
@@ -197,7 +239,7 @@ public class RagService {
 
     private void send(SseEmitter emitter, String type, Object data) throws IOException {
         emitter.send(SseEmitter.event().name(type)
-                .data(objectMapper.writeValueAsString(Map.of("type", type, "data", data))));
+                .data(Map.of("type", type, "data", data), MediaType.APPLICATION_JSON));
     }
 
     private void fail(SseEmitter emitter, Throwable cause) {
@@ -248,11 +290,12 @@ public class RagService {
         return text;
     }
 
-    private ChatClient.ChatClientRequestSpec prompt(String question, List<KnowledgeChunk> chunks,
-                                                   List<ConversationMemory.Turn> history) {
+    private ChatClient.ChatClientRequestSpec prompt(String question, ChatRequest request, ToolCallback[] tools) {
         if (!StringUtils.hasText(aiConfig.chatProvider().getApiKey())) throw new IllegalStateException("问答模型未配置");
-        return chatClient.prompt().system(getSystemPrompt()).messages(ConversationMemory.messages(history))
-                .user(buildUserPrompt(question, buildContext(chunks)))
+        return chatClient.prompt().system(getSystemPrompt() + "\n\n" + ANSWER_TOOLS_PROMPT)
+                .messages(ConversationMemory.messages(request.history()))
+                .user(buildUserPrompt(question, buildContext(request.chunks())))
+                .toolCallbacks(tools)
                 .options(OpenAiChatOptions.builder().reasoningEffort(reasoningEffort()).build());
     }
 
@@ -271,26 +314,43 @@ public class RagService {
         return StringUtils.hasText(value) ? value.strip() : null;
     }
 
-    private String rewrite(String question, List<ConversationMemory.Turn> history) {
+    String rewrite(String question, List<ConversationMemory.Turn> history) {
         if (history.isEmpty() || !StringUtils.hasText(aiConfig.chatProvider().getApiKey())
                 || (question.strip().length() > 16 && !FOLLOW_UP.matcher(question.strip()).find())) return question;
         try {
             var recent = history.subList(Math.max(0, history.size() - 2), history.size());
+            var summary = new StringBuilder("【最近对话摘要】\n");
+            for (var turn : recent) {
+                summary.append("学生提问：").append(summarize(turn.question(), 120)).append('\n')
+                        .append("历史答复：").append(summarize(turn.answer(), 240)).append('\n');
+            }
+            summary.append("【当前追问】\n").append(question);
             // 设整个请求的时间上限，超时会取消上游。独立问句只用于检索。
             String rewritten = chatClient.prompt()
-                    .system("将最后一条学生追问改写为一条语义完整的中文检索问句，保留相关政策主题。只输出问句，不回答，也不添加事实。")
-                    .messages(ConversationMemory.messages(recent)).user(question)
+                    .system(REWRITE_PROMPT).user(summary.toString())
                     .options(OpenAiChatOptions.builder().temperature(0.1).maxTokens(100).build())
                     .stream().content().collect(StringBuilder::new, StringBuilder::append)
                     .timeout(Duration.ofSeconds(3)).block().toString().strip();
-            if (StringUtils.hasText(rewritten) && rewritten.length() <= 200) {
+            if (rewritten.equals(question.strip()) || isRewriteQuestion(question, rewritten)) {
                 log.debug("已使用会话历史改写追问");
-                return rewritten;
+                return rewritten.equals(question.strip()) ? question : rewritten;
             }
         } catch (RuntimeException e) {
             log.info("追问改写失败，使用原问题检索（{}）", e.getClass().getSimpleName());
         }
         return question;
+    }
+
+    private static String summarize(String text, int limit) {
+        String line = text.replaceAll("\\s+", " ").strip();
+        return line.length() <= limit ? line : line.substring(0, limit) + "…";
+    }
+
+    private static boolean isRewriteQuestion(String original, String candidate) {
+        if (candidate.length() > 60 || !REWRITE_QUESTION.matcher(candidate).matches()
+                || ANSWER_PREFIX.matcher(candidate).find()) return false;
+        var originalNumbers = REWRITE_NUMBERS.matcher(original).results().map(MatchResult::group).collect(Collectors.toSet());
+        return REWRITE_NUMBERS.matcher(candidate).results().map(MatchResult::group).allMatch(originalNumbers::contains);
     }
 
     private boolean vectorReady() {
@@ -382,7 +442,7 @@ public class RagService {
 
     private String buildUserPrompt(String question, String context) {
         return """
-                请根据以下参考文档回答学生问题。
+                请依据以下参考文档和适用的校园只读工具回答学生问题。
 
                 ===== 参考文档 =====
                 %s
@@ -390,7 +450,7 @@ public class RagService {
 
                 学生问题：%s
 
-                请严格按系统规则作答；若文档不足，明确说明无法依据现有条款回答。
+                请按系统规则作答。若文档和适用工具均无依据，请说明无法依据现有条款回答。
                 """.formatted(context, question);
     }
 
