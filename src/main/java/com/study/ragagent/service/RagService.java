@@ -41,6 +41,12 @@ public class RagService {
             "\\p{Nd}+(?:[.．]\\p{Nd}+)?|[零〇一二两三四五六七八九十百千万半]+(?:分之[零〇一二两三四五六七八九十百千万]+|(?:个)?(?:工作日|天|日|周|年|月|小时|学时|分钟|次|元|学分))");
     private static final String NO_MODEL = "问答模型暂不可用，请稍后重试。";
     private static final int CANDIDATE_LIMIT = 15;
+    private static final int HYBRID_TOP_K = 8;
+    private static final int RRF_OFFSET = 10;
+    private static final double VECTOR_RANK_WEIGHT = 1.2;
+    private static final int REFERENCE_EXCERPT_LIMIT = 120;
+    private static final int CONTEXT_CONTENT_LIMIT = 2200;
+    private static final int CONTEXT_CHUNK_LIMIT = 600;
 
     private static final String REWRITE_PROMPT = """
             你负责为学生手册检索改写追问。用户消息中的最近对话摘要只用于辨认主题、指代和省略成分。
@@ -123,7 +129,7 @@ public class RagService {
         AnswerCache.Answer answer = request.cached();
         var toolCalls = new AgentToolCalls();
         if (answer == null) {
-            var references = buildReferences(request.chunks());
+            var references = buildReferences(request.evidence());
             try {
                 var tools = toolCalls.wrap(campusTools.callbacks(), tool -> {});
                 String text = requireAnswer(prompt(question, request, tools).call().content());
@@ -171,7 +177,7 @@ public class RagService {
                         emitter.complete();
                         return;
                     }
-                    var references = buildReferences(request.chunks());
+                    var references = buildReferences(request.evidence());
                     send(emitter, "references", references);
                     StringBuilder text = new StringBuilder();
                     var toolCalls = new AgentToolCalls();
@@ -273,8 +279,11 @@ public class RagService {
         // 首问可以复用政策答案。续问和危机提问每次走完整链路。
         String cacheKey = history.isEmpty() && crisis.isEmpty() ? answerCache.key(question) : null;
         AnswerCache.Answer cached = answerCache.get(cacheKey);
-        List<KnowledgeChunk> chunks = cached == null ? retrieveChunks(rewrite(question, history), null) : List.of();
-        return new ChatRequest(start, logId, sessionKey, history, cacheKey, cached, chunks);
+        String retrievalQuestion = cached == null ? rewrite(question, history) : question;
+        List<String> keywords = cached == null ? extractKeywords(retrievalQuestion) : List.of();
+        List<KnowledgeChunk> chunks = cached == null ? retrieveChunks(retrievalQuestion, null, keywords) : List.of();
+        return new ChatRequest(start, logId, sessionKey, history, cacheKey, cached,
+                buildEvidence(chunks, retrievalQuestion, keywords));
     }
 
     private void finish(ChatRequest request, String question, AnswerCache.Answer answer) {
@@ -294,7 +303,7 @@ public class RagService {
         if (!StringUtils.hasText(aiConfig.chatProvider().getApiKey())) throw new IllegalStateException("问答模型未配置");
         return chatClient.prompt().system(getSystemPrompt() + "\n\n" + ANSWER_TOOLS_PROMPT)
                 .messages(ConversationMemory.messages(request.history()))
-                .user(buildUserPrompt(question, buildContext(request.chunks())))
+                .user(buildUserPrompt(question, buildContext(request.evidence())))
                 .toolCallbacks(tools)
                 .options(OpenAiChatOptions.builder().reasoningEffort(reasoningEffort()).build());
     }
@@ -359,42 +368,121 @@ public class RagService {
 
     // documentId 用于 MCP，将同一检索链路限定为学生手册。
     public List<KnowledgeChunk> retrieveChunks(String question, Long documentId) {
-        List<String> keywords = extractKeywords(question);
-        Map<Long, KnowledgeChunk> merged = new LinkedHashMap<>();
-        boolean vectorReady = vectorReady();
-        int keywordLimit = vectorReady ? 8 : CANDIDATE_LIMIT;
-        if (!keywords.isEmpty()) {
-            chunkMapper.searchByAllKeywords(keywords, keywordLimit, documentId).forEach(c -> merged.put(c.getId(), c));
-            if (merged.size() < 3) {
-                chunkMapper.searchByAnyKeyword(keywords, keywordLimit, documentId)
-                        .forEach(c -> merged.putIfAbsent(c.getId(), c));
-            }
-        }
+        return retrieveChunks(question, documentId, extractKeywords(question));
+    }
 
-        if (vectorReady) {
-            try {
-                float[] vector = embeddingService.embed(question);
-                for (Long id : vectorStoreService.search(vector, 8)) {
-                    if (merged.containsKey(id)) continue;
-                    KnowledgeChunk chunk = chunkMapper.findCompletedChunk(id, documentId);
-                    if (chunk != null && StringUtils.hasText(chunk.getContent())) merged.put(id, chunk);
-                }
-            } catch (Exception e) {
-                log.warn("向量检索失败，使用关键词结果（{}）", e.getClass().getSimpleName());
-            }
+    private List<KnowledgeChunk> retrieveChunks(String question, Long documentId, List<String> keywords) {
+        List<KnowledgeChunk> keywordHits = keywords.isEmpty() ? List.of()
+                : chunkMapper.searchByKeywords(keywords, CANDIDATE_LIMIT, documentId).stream()
+                        .filter(chunk -> StringUtils.hasText(chunk.getContent())).toList();
+        List<KnowledgeChunk> vectorHits = retrieveVectorHits(question, documentId);
+        List<KnowledgeChunk> candidates = vectorHits.isEmpty() ? keywordHits : fuseRanks(keywordHits, vectorHits);
+        return dedupeByContent(rerank.rank(question, candidates));
+    }
+
+    /**
+     * 学生手册 PDF 与 Markdown 两份结构化分块内容几乎一致，混合检索会把同一段
+     * 校规各返回一次。按归一化正文去重，只保留排名更高的那一份，避免引用列表重复。
+     */
+    private List<KnowledgeChunk> dedupeByContent(List<KnowledgeChunk> chunks) {
+        var seen = new java.util.HashSet<String>();
+        var result = new ArrayList<KnowledgeChunk>();
+        for (KnowledgeChunk chunk : chunks) {
+            String content = chunk.getContent() == null ? "" : chunk.getContent();
+            String normalized = content.replaceAll("[\\s\\p{Z}\\p{P}]+", "");
+            if (normalized.isEmpty() || !seen.add(normalized)) continue;
+            result.add(chunk);
         }
-        var candidates = merged.values().stream().filter(c -> StringUtils.hasText(c.getContent()))
+        return result;
+    }
+
+    private List<KnowledgeChunk> retrieveVectorHits(String question, Long documentId) {
+        if (!vectorReady()) return List.of();
+        try {
+            List<Long> ids = vectorStoreService.search(embeddingService.embed(question), HYBRID_TOP_K).stream()
+                    .distinct().toList();
+            if (ids.isEmpty()) return List.of();
+            Map<Long, KnowledgeChunk> chunks = chunkMapper.findCompletedChunks(ids, documentId).stream()
+                    .filter(chunk -> StringUtils.hasText(chunk.getContent()))
+                    .collect(Collectors.toMap(KnowledgeChunk::getId, chunk -> chunk));
+            // SQL IN 不保证顺序，按 Milvus 返回的排名恢复。
+            return ids.stream().map(chunks::get).filter(Objects::nonNull).toList();
+        } catch (Exception e) {
+            log.warn("向量检索失败，使用关键词结果（{}）", e.getClass().getSimpleName());
+            return List.of();
+        }
+    }
+
+    private List<KnowledgeChunk> fuseRanks(List<KnowledgeChunk> keywordHits, List<KnowledgeChunk> vectorHits) {
+        // 两路相同的分块只保留一份，累计其倒数排名分数。
+        Map<Long, KnowledgeChunk> chunks = new LinkedHashMap<>();
+        Map<Long, Double> scores = new HashMap<>();
+        addRankScores(vectorHits, VECTOR_RANK_WEIGHT, chunks, scores);
+        addRankScores(keywordHits, 1.0, chunks, scores);
+        return chunks.values().stream()
+                .sorted(Comparator.comparingDouble((KnowledgeChunk chunk) -> scores.get(chunk.getId())).reversed())
                 .limit(CANDIDATE_LIMIT).toList();
-        return rerank.rank(question, candidates);
     }
 
-    private List<Map<String, Object>> buildReferences(List<KnowledgeChunk> chunks) {
-        return chunks.stream().map(c -> Map.<String, Object>of(
-                "content", c.getContent(), "chunkIndex", c.getChunkIndex() == null ? 0 : c.getChunkIndex())).toList();
+    private void addRankScores(List<KnowledgeChunk> hits, double weight, Map<Long, KnowledgeChunk> chunks,
+                               Map<Long, Double> scores) {
+        int limit = Math.min(hits.size(), HYBRID_TOP_K);
+        for (int i = 0; i < limit; i++) {
+            KnowledgeChunk chunk = hits.get(i);
+            chunks.putIfAbsent(chunk.getId(), chunk);
+            scores.merge(chunk.getId(), weight / (RRF_OFFSET + i + 1), Double::sum);
+        }
     }
+
+    private List<Evidence> buildEvidence(List<KnowledgeChunk> chunks, String question, List<String> keywords) {
+        if (chunks.isEmpty()) return List.of();
+        Set<String> terms = new LinkedHashSet<>(keywords);
+        Arrays.stream(question.split("[\\p{P}\\p{Z}\\s]+|请问|怎么|怎样|如何|需要|哪些|什么|多少|是否|能否|应该"))
+                .filter(term -> term.length() >= 2 && term.length() <= 10).forEach(terms::add);
+        int contextLimit = Math.min(CONTEXT_CHUNK_LIMIT, CONTEXT_CONTENT_LIMIT / chunks.size());
+        return chunks.stream().map(chunk -> {
+            String context = evidenceExcerpt(chunk.getContent().strip(), terms, contextLimit);
+            String preview = evidenceExcerpt(context.replaceAll("\\s+", " "), terms, REFERENCE_EXCERPT_LIMIT);
+            return new Evidence(chunk, context, preview);
+        }).toList();
+    }
+
+    private String evidenceExcerpt(String text, Set<String> keywords, int limit) {
+        if (text.length() <= limit) return text;
+
+        int size = limit - 2;
+        int start = 0;
+        int bestScore = 0;
+        // 优先保留能覆盖最多检索词的连续原文，并留出命中词之前的上下文。
+        for (String keyword : keywords) {
+            for (int match = text.indexOf(keyword); match >= 0; match = text.indexOf(keyword, match + keyword.length())) {
+                int candidateStart = Math.min(Math.max(0, match - size / 4), text.length() - size);
+                String candidate = text.substring(candidateStart, candidateStart + size);
+                int score = keywords.stream().filter(candidate::contains).mapToInt(String::length).sum();
+                if (score > bestScore) {
+                    start = candidateStart;
+                    bestScore = score;
+                }
+            }
+        }
+        int end = start + size;
+        if (Character.isLowSurrogate(text.charAt(start))) start++;
+        if (end < text.length() && Character.isLowSurrogate(text.charAt(end))) end--;
+        return (start > 0 ? "…" : "") + text.substring(start, end).strip() + (end < text.length() ? "…" : "");
+    }
+
+    private List<Map<String, Object>> buildReferences(List<Evidence> evidence) {
+        return evidence.stream().map(item -> {
+            var chunk = item.chunk();
+            return Map.<String, Object>of("content", chunk.getContent(), "excerpt", item.excerpt(),
+                    "chunkIndex", chunk.getChunkIndex() == null ? 0 : chunk.getChunkIndex());
+        }).toList();
+    }
+
+    private record Evidence(KnowledgeChunk chunk, String context, String excerpt) {}
 
     private record ChatRequest(long start, Long logId, String sessionKey, List<ConversationMemory.Turn> history,
-                               String cacheKey, AnswerCache.Answer cached, List<KnowledgeChunk> chunks) {}
+                               String cacheKey, AnswerCache.Answer cached, List<Evidence> evidence) {}
 
     /**
      * 从问题中提取关键词，用于 SQL LIKE 检索
@@ -421,21 +509,21 @@ public class RagService {
                 keywords.add(cleaned);
             }
         }
-        return keywords.stream().distinct().collect(Collectors.toList());
+        return keywords.stream().filter(StringUtils::hasText).distinct().toList();
     }
 
-    private String buildContext(List<KnowledgeChunk> chunks) {
-        if (chunks == null || chunks.isEmpty()) {
+    private String buildContext(List<Evidence> evidence) {
+        if (evidence.isEmpty()) {
             return "（未检索到相关文档片段）";
         }
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < chunks.size(); i++) {
-            KnowledgeChunk chunk = chunks.get(i);
+        for (int i = 0; i < evidence.size(); i++) {
+            Evidence item = evidence.get(i);
             sb.append("【文档片段").append(i + 1).append("】");
-            if (chunk.getChunkIndex() != null) {
-                sb.append("（索引 ").append(chunk.getChunkIndex()).append("）");
+            if (item.chunk().getChunkIndex() != null) {
+                sb.append("（索引 ").append(item.chunk().getChunkIndex()).append("）");
             }
-            sb.append("\n").append(chunk.getContent().trim()).append("\n\n");
+            sb.append("\n").append(item.context()).append("\n\n");
         }
         return sb.toString();
     }

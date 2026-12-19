@@ -43,7 +43,9 @@ public class AiConfig {
     public static class EmbeddingConfig {
         private String baseUrl;
         private String apiKey;
+        private boolean apiKeyRequired = true;
         private String model;
         private int dimension = 1024;
+        private int timeoutMs = 4000;
     }
 }

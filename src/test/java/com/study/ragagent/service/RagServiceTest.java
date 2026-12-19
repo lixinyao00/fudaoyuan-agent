@@ -3,6 +3,7 @@ package com.study.ragagent.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.study.ragagent.config.AiConfig;
 import com.study.ragagent.controller.ChatController;
+import com.study.ragagent.domain.entity.KnowledgeChunk;
 import com.study.ragagent.mapper.KnowledgeChunkMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -25,6 +26,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Schedulers;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +56,75 @@ class RagServiceTest {
 
     private final ObjectMapper json = new ObjectMapper();
     private final AnswerCache cache = mock(AnswerCache.class);
+    private final EmbeddingService embedding = mock(EmbeddingService.class);
+    private final VectorStoreService vectors = mock(VectorStoreService.class);
+    private final KnowledgeChunkMapper chunks = mock(KnowledgeChunkMapper.class);
+
+    @Test
+    void fusesBothRanksAndKeepsCompletedHitsInTheRequestedDocument() throws Exception {
+        String question = "怎么请假？";
+        float[] queryVector = {1.0f};
+        when(embedding.isConfigured()).thenReturn(true);
+        when(vectors.isReady()).thenReturn(true);
+        when(embedding.embed(question)).thenReturn(queryVector);
+        when(vectors.search(queryVector, 8)).thenReturn(List.of(31L, 42L, 31L, 77L, 99L));
+        when(chunks.searchByKeywords(List.of("请假"), 15, 5L))
+                .thenReturn(List.of(chunk(1, "关键词首条"), chunk(42, "关键词和向量都命中")));
+        when(chunks.findCompletedChunks(List.of(31L, 42L, 77L, 99L), 5L))
+                .thenReturn(List.of(chunk(42, "关键词和向量都命中"), chunk(99, " "), chunk(31, "仅向量命中")));
+
+        assertThat(rag(mock(ChatModel.class)).retrieveChunks(question, 5L))
+                .extracting(KnowledgeChunk::getId).containsExactly(42L, 31L, 1L);
+        verify(chunks).findCompletedChunks(List.of(31L, 42L, 77L, 99L), 5L);
+    }
+
+    @Test
+    void keepsAllKeywordCandidatesWhenEmbeddingFails() throws Exception {
+        String question = "怎么请假？";
+        when(embedding.isConfigured()).thenReturn(true);
+        when(vectors.isReady()).thenReturn(true);
+        when(embedding.embed(question)).thenThrow(new IOException());
+        var keywordHits = java.util.stream.LongStream.rangeClosed(1, 15)
+                .mapToObj(id -> chunk(id, "请假规定 " + id)).toList();
+        when(chunks.searchByKeywords(List.of("请假"), 15, null)).thenReturn(keywordHits);
+
+        assertThat(rag(mock(ChatModel.class)).retrieveChunks(question, null)).isEqualTo(keywordHits);
+        verify(vectors, never()).search(any(), anyInt());
+    }
+
+    @Test
+    void legacyChunksKeepTheMatchedClauseWithinThePromptBudgetAndExposeTheOriginal() {
+        String question = "因病怎么请假？";
+        String clause = "学生因病请假应当提交医院证明。";
+        String original = "有关学籍的其他条款。".repeat(350) + clause + "另附办理规定。".repeat(350);
+        var candidates = java.util.stream.LongStream.rangeClosed(1, 5).mapToObj(id -> chunk(id, original)).toList();
+        when(chunks.searchByKeywords(List.of("请假"), 15, null)).thenReturn(candidates);
+        var model = mock(ChatModel.class);
+        when(model.call(any(Prompt.class))).thenReturn(new ChatResponse(List.of(new Generation(new AssistantMessage("请提交医院证明。")))));
+
+        var answer = rag(model).chat(question, null, null);
+        var reference = json.valueToTree(answer.get("references")).get(0);
+
+        assertThat(reference.path("content").asText()).isEqualTo(original);
+        String excerpt = reference.path("excerpt").asText();
+        assertThat(excerpt).contains(clause).startsWith("…").endsWith("…");
+        assertThat(excerpt.length()).isLessThanOrEqualTo(120);
+
+        var promptCaptor = ArgumentCaptor.forClass(Prompt.class);
+        verify(model).call(promptCaptor.capture());
+        String prompt = promptCaptor.getValue().getUserMessage().getText();
+        String evidence = prompt.split("===== 参考文档 =====\\n", 2)[1].split("===== 参考文档结束 =====", 2)[0]
+                .replaceAll("【文档片段\\d+】\\n", "").replace("\n", "");
+        assertThat(evidence).contains(clause).doesNotContain(original);
+        assertThat(evidence.length()).isLessThanOrEqualTo(2200);
+    }
+
+    private static KnowledgeChunk chunk(long id, String content) {
+        var chunk = new KnowledgeChunk();
+        chunk.setId(id);
+        chunk.setContent(content);
+        return chunk;
+    }
 
     @Test
     void rewritesUsingTwoBoundedHistoryTurnsAsUserTextOnly() {
@@ -184,7 +255,7 @@ class RagServiceTest {
             invocation.getArgument(0, Runnable.class).run();
             return null;
         }).when(executor).execute(any(Runnable.class));
-        return new RagService(mock(EmbeddingService.class), mock(VectorStoreService.class), mock(KnowledgeChunkMapper.class),
+        return new RagService(embedding, vectors, chunks,
                 ai, mock(SystemConfigService.class), mock(ChatLogService.class), mock(CrisisAlertService.class),
                 mock(ConversationMemory.class), cache, rerank, new CampusAgentTools(), ChatClient.create(model),
                 executor, Schedulers.immediate(), json);

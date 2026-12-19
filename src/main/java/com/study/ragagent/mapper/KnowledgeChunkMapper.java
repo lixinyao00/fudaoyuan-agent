@@ -13,37 +13,35 @@ public interface KnowledgeChunkMapper extends BaseMapper<KnowledgeChunk> {
 
     @Select("""
             <script>
-            SELECT kc.* FROM knowledge_chunk kc JOIN document d ON d.id = kc.document_id
-            WHERE d.status = 'COMPLETED'
-            <if test="documentId != null">AND d.id = #{documentId}</if>
-            AND (
-            <foreach collection='keywords' item='kw' separator=' AND '>
-              content LIKE CONCAT('%', #{kw}, '%')
-            </foreach>
-            )
-            ORDER BY kc.id
+            SELECT ranked.* FROM (
+              SELECT kc.*, (
+                <foreach collection='keywords' item='kw' separator=' + '>
+                  CASE WHEN kc.content LIKE CONCAT('%', #{kw}, '%') THEN 1 ELSE 0 END
+                </foreach>
+              ) AS term_matches
+              FROM knowledge_chunk kc JOIN document d ON d.id = kc.document_id
+              WHERE d.status = 'COMPLETED'
+              <if test="documentId != null">AND d.id = #{documentId}</if>
+            ) ranked
+            WHERE ranked.term_matches > 0
+            ORDER BY ranked.term_matches DESC, ranked.id
             LIMIT #{limit}
             </script>
             """)
-    List<KnowledgeChunk> searchByAllKeywords(@Param("keywords") List<String> keywords, @Param("limit") int limit,
-                                               @Param("documentId") Long documentId);
+    List<KnowledgeChunk> searchByKeywords(@Param("keywords") List<String> keywords, @Param("limit") int limit,
+                                          @Param("documentId") Long documentId);
 
     @Select("""
             <script>
             SELECT kc.* FROM knowledge_chunk kc JOIN document d ON d.id = kc.document_id
             WHERE d.status = 'COMPLETED'
             <if test="documentId != null">AND d.id = #{documentId}</if>
-            AND (
-            <foreach collection='keywords' item='kw' separator=' OR '>
-              content LIKE CONCAT('%', #{kw}, '%')
-            </foreach>
-            )
-            ORDER BY kc.id
-            LIMIT #{limit}
+            AND kc.id IN
+            <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>
             </script>
             """)
-    List<KnowledgeChunk> searchByAnyKeyword(@Param("keywords") List<String> keywords, @Param("limit") int limit,
-                                               @Param("documentId") Long documentId);
+    List<KnowledgeChunk> findCompletedChunks(@Param("ids") List<Long> ids, @Param("documentId") Long documentId);
+
     @Select("""
             <script>
             SELECT kc.* FROM knowledge_chunk kc JOIN document d ON d.id = kc.document_id

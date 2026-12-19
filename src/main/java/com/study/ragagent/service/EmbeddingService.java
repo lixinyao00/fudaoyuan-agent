@@ -6,40 +6,41 @@ import com.study.ragagent.config.AiConfig;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
-import java.util.ArrayList;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 向量化服务
- * 调用千问 Embedding API；未配置 API Key 时抛异常（不生成假向量），
- * 由调用方决定降级为纯关键词检索
+ * 调用 OpenAI 兼容的 Embedding API，失败后由调用方降级为关键词检索。
  */
 @Slf4j
 @Service
 public class EmbeddingService {
 
-    @Autowired
-    private AiConfig aiConfig;
-
-    private final OkHttpClient client = new OkHttpClient.Builder()
-            .callTimeout(4, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(false)
-            .build();
-
+    private final AiConfig.EmbeddingConfig config;
+    private final OkHttpClient client;
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    public EmbeddingService(AiConfig aiConfig) {
+        config = aiConfig.getEmbedding();
+        client = new OkHttpClient.Builder()
+                .callTimeout(Duration.ofMillis(Math.max(1, config.getTimeoutMs())))
+                .retryOnConnectionFailure(false)
+                .build();
+    }
 
     @PostConstruct
     void logConfiguration() {
-        if (!isConfigured()) log.info("Embedding API Key 未配置，使用关键词检索");
+        if (!isConfigured()) log.info("Embedding 未配置完整，使用关键词检索");
     }
 
     public boolean isConfigured() {
-        String apiKey = aiConfig.getEmbedding().getApiKey();
-        return apiKey != null && !apiKey.isBlank();
+        return StringUtils.hasText(config.getBaseUrl()) && StringUtils.hasText(config.getModel())
+                && (!config.isApiKeyRequired() || StringUtils.hasText(config.getApiKey()));
     }
 
     public float[] embed(String text) throws Exception {
@@ -47,40 +48,52 @@ public class EmbeddingService {
     }
 
     public List<float[]> embedBatch(List<String> texts) throws Exception {
-        String apiKey = aiConfig.getEmbedding().getApiKey();
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new IllegalStateException("未配置 Embedding API Key，向量检索不可用");
+        if (!isConfigured()) {
+            throw new IllegalStateException("Embedding 未配置完整，向量检索不可用");
         }
 
-        String url = aiConfig.getEmbedding().getBaseUrl() + "/embeddings";
-        String model = aiConfig.getEmbedding().getModel();
-        String requestBody = objectMapper.writeValueAsString(new EmbeddingRequest(model, texts));
+        String url = config.getBaseUrl().replaceFirst("/+$", "") + "/embeddings";
+        String requestBody = objectMapper.writeValueAsString(new EmbeddingRequest(config.getModel(), texts));
 
-        Request request = new Request.Builder()
+        var request = new Request.Builder()
                 .url(url)
-                .addHeader("Authorization", "Bearer " + apiKey)
-                .addHeader("Content-Type", "application/json")
-                .post(RequestBody.create(requestBody, MediaType.parse("application/json")))
-                .build();
+                .post(RequestBody.create(requestBody, MediaType.get("application/json")));
+        if (StringUtils.hasText(config.getApiKey())) {
+            request.header("Authorization", "Bearer " + config.getApiKey());
+        }
 
-        try (Response response = client.newCall(request).execute()) {
+        try (Response response = client.newCall(request.build()).execute()) {
             String body = response.body() != null ? response.body().string() : "";
             if (!response.isSuccessful()) {
                 throw new RuntimeException("Embedding API 调用失败: " + response.code());
             }
-
-            JsonNode data = objectMapper.readTree(body).get("data");
-            List<float[]> vectors = new ArrayList<>();
-            for (int i = 0; i < data.size(); i++) {
-                JsonNode embedding = data.get(i).get("embedding");
-                float[] vector = new float[embedding.size()];
-                for (int j = 0; j < embedding.size(); j++) {
-                    vector[j] = (float) embedding.get(j).asDouble();
-                }
-                vectors.add(vector);
-            }
-            return vectors;
+            return readVectors(objectMapper.readTree(body).path("data"), texts.size());
         }
+    }
+
+    private List<float[]> readVectors(JsonNode data, int count) {
+        if (!data.isArray() || data.size() != count) {
+            throw new IllegalStateException("Embedding API 返回的向量数量不正确");
+        }
+        float[][] vectors = new float[count][];
+        for (int i = 0; i < count; i++) {
+            JsonNode row = data.get(i);
+            int index = row.path("index").asInt(i);
+            JsonNode embedding = row.path("embedding");
+            if (index < 0 || index >= count || vectors[index] != null
+                    || !embedding.isArray() || embedding.size() != config.getDimension()) {
+                throw new IllegalStateException("Embedding API 返回的向量索引或维度不正确");
+            }
+            float[] vector = new float[config.getDimension()];
+            for (int j = 0; j < vector.length; j++) {
+                vector[j] = (float) embedding.get(j).asDouble(Double.NaN);
+                if (!Float.isFinite(vector[j])) {
+                    throw new IllegalStateException("Embedding API 返回了无效的向量数值");
+                }
+            }
+            vectors[index] = vector;
+        }
+        return Arrays.asList(vectors);
     }
 
     private record EmbeddingRequest(String model, List<String> input) {}

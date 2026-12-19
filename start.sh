@@ -13,15 +13,17 @@ if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/java" ]; then
 fi
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${MAVEN_HOME:+$MAVEN_HOME/bin:}$HOME/.local/bin:$PATH"
 
-if [ -f .env ]; then
-    set -a
-    source .env
-    set +a
-fi
+set -a
+for env_file in .env .env.local; do
+    if [ -f "$env_file" ]; then
+        source "$env_file"
+    fi
+done
+set +a
 
 REBUILD=0
 BUILD_WEB=0
-PORT=8080
+PORT="${SERVER_PORT:-8080}"
 PROFILE="${SPRING_PROFILES_ACTIVE:-}"
 
 while [[ $# -gt 0 ]]; do
