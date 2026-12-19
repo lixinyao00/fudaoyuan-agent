@@ -38,11 +38,33 @@
           <!-- Citations -->
           <div v-if="msg.references && msg.references.length > 0" class="citations">
             <details>
-              <summary>📖 依据来源 ({{ msg.references.length }}条)</summary>
-              <div v-for="(c, j) in msg.references" :key="j" class="citation-item">
-                <div class="citation-title">文档片段 {{ c.chunkIndex }}</div>
-                <div class="citation-snippet">{{ c.content }}</div>
+              <summary>回答依据（{{ msg.references.length }} 条）</summary>
+              <div
+                v-for="(reference, j) in msg.references.slice(0, msg.showAllReferences ? undefined : citationPreviewCount)"
+                :key="j"
+                class="citation-item"
+              >
+                <div class="citation-heading">
+                  <span class="citation-title">文档片段 {{ reference.chunkIndex }}</span>
+                  <button
+                    v-if="reference.content && reference.content.trim() !== reference.preview"
+                    class="citation-action"
+                    type="button"
+                    :aria-expanded="msg.activeReference === j"
+                    @click="msg.activeReference = msg.activeReference === j ? null : j"
+                  >{{ msg.activeReference === j ? '收起原文' : '查看原文' }}</button>
+                </div>
+                <div class="citation-snippet" :class="{ 'citation-full': msg.activeReference === j }">
+                  {{ msg.activeReference === j ? reference.content : reference.preview }}
+                </div>
               </div>
+              <button
+                v-if="msg.references.length > citationPreviewCount"
+                class="citation-action citation-more"
+                type="button"
+                :aria-expanded="msg.showAllReferences"
+                @click="toggleAllReferences(msg)"
+              >{{ msg.showAllReferences ? '收起其他依据' : `查看其余 ${msg.references.length - citationPreviewCount} 条依据` }}</button>
             </details>
           </div>
         </div>
@@ -87,6 +109,7 @@ const connected = ref(false)
 const chatContainer = ref(null)
 const inputEl = ref(null)
 const streamingContent = ref('')
+const citationPreviewCount = 2
 let abortFn = null
 const sessionId = ref(makeSessionId())
 
@@ -129,6 +152,19 @@ function scrollToBottom() {
   })
 }
 
+function citationPreview(reference) {
+  const text = (reference.excerpt || reference.content || '').replace(/\s+/g, ' ').trim()
+  const characters = Array.from(text)
+  return characters.length > 120 ? `${characters.slice(0, 119).join('')}…` : text
+}
+
+function toggleAllReferences(message) {
+  message.showAllReferences = !message.showAllReferences
+  if (!message.showAllReferences && message.activeReference >= citationPreviewCount) {
+    message.activeReference = null
+  }
+}
+
 async function sendMessage(text) {
   const msg = (text || input.value).trim()
   if (!msg || loading.value) return
@@ -145,7 +181,9 @@ async function sendMessage(text) {
   messages.value.push({
     role: 'assistant',
     content: '',
-    references: []
+    references: [],
+    activeReference: null,
+    showAllReferences: false
   })
 
   const activeSession = sessionId.value
@@ -153,7 +191,10 @@ async function sendMessage(text) {
     abortFn = chatStream(msg, {
       onReferences(refs) {
         if (activeSession !== sessionId.value) return
-        messages.value[assistantIndex].references = refs
+        messages.value[assistantIndex].references = refs.map(reference => ({
+          ...reference,
+          preview: citationPreview(reference)
+        }))
       },
       onChunk(chunk) {
         if (activeSession !== sessionId.value) return
@@ -277,7 +318,12 @@ function formatMessage(text) {
   border-radius: 6px; border-left: 3px solid #1a73e8;
 }
 .citation-title { font-weight: 600; font-size: 13px; color: #333; }
+.citation-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 .citation-snippet { font-size: 12px; color: #555; margin-top: 4px; line-height: 1.5; }
+.citation-full { white-space: pre-wrap; overflow-wrap: anywhere; }
+.citation-action { border: 0; background: transparent; padding: 2px 0; color: #1f64da; cursor: pointer; font: inherit; font-size: 12px; }
+.citation-action:hover { text-decoration: underline; }
+.citation-more { margin-top: 8px; }
 
 .input-area {
   padding: 14px 24px; background: white;
